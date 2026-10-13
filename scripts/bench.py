@@ -81,6 +81,23 @@ cores and the same 222 seeded movies. req/s at concurrency 1 / 8 / 32:
 - GET /movies/recent is faster because it reads an index instead of running
   a subquery per movie.
 
+3.0.1 against 3.0.2, measured the same way on 2026-10-13:
+
+                                3.0.1                      3.0.2
+    GET /movies                 1.5k / 1.9k / 1.9k         2.8k / 4.2k / 4.3k
+    GET /movies/tt0000001       8.3k / 28.4k / 27.6k       8.5k / 29.6k / 28.2k
+    GET /movies/recent?limit=50 3.4k / 5.5k / 5.7k         5.0k / 11.7k / 11.4k
+    GET /movies/{id}/history    10.2k / 48.1k / 50.4k      10.1k / 51.2k / 50.4k
+
+- The view cut the closing `}` off each doc with length() and substr(). On
+  TEXT those count characters, so every doc was walked twice, and that was
+  half of GET /movies. 3.0.2 cuts it off as a byte instead.
+- GET /movies/recent was also re-preparing its statement on every request.
+  SQLite plans around the value bound to `LIMIT ?` and throws the plan away
+  when it's bound again. Turning on QPSG stops that (about 20µs a request).
+- Appending in Rust measured 4.4k / 9.6k / 9.3k for GET /movies. It still
+  isn't worth it for one user.
+
 
 Memory
 ------

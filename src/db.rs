@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
@@ -44,11 +45,15 @@ const INDEXES: &str = "
 /// and rewrites every doc on every read: GET /movies measured 7x slower that
 /// way. It relies on `data` always being a non-empty JSON object written by
 /// serde (so it ends in `}`), and `refreshed` needing no escaping.
+///
+/// The closing `}` is cut off as a byte, through a BLOB. On TEXT, length()
+/// and substr() count characters, which walks every doc twice: GET /movies
+/// measured 2x slower that way.
 const VIEWS: &str = "
     DROP VIEW IF EXISTS movie_docs;
     CREATE VIEW movie_docs AS
     SELECT imdb_id, title, year, refreshed,
-           substr(data, 1, length(data) - 1)
+           substr(CAST(data AS BLOB), 1, octet_length(data) - 1)
                || ',\"personal\":' || personal
                || ',\"refreshed\":\"' || refreshed || '\"}' AS doc
     FROM movies;
@@ -60,6 +65,11 @@ pub(crate) fn set_connection_pragmas(db: &Connection) -> rusqlite::Result<()> {
     db.pragma_update(None, "mmap_size", 64 * 1024 * 1024)?;
     db.pragma_update(None, "cache_size", -8 * 1024)?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
+    // QPSG: plan from the SQL alone, never from bound values. Without it
+    // SQLite builds a bound `LIMIT ?` into the plan and re-prepares the
+    // statement on every re-bind, which defeats prepare_cached for
+    // /movies/recent (about 20µs a request).
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(())
 }
 
@@ -109,6 +119,7 @@ pub(crate) fn snapshot_ratings(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::StatementStatus;
     use serde_json::json;
 
     use super::*;
@@ -187,5 +198,19 @@ mod tests {
         assert_eq!(count(&db, "PRAGMA temp_store"), 2);
         // A negative cache_size is in KiB and reads back unchanged.
         assert_eq!(count(&db, "PRAGMA cache_size"), -8 * 1024);
+    }
+
+    #[test]
+    fn set_connection_pragmas_keeps_a_bound_limit_from_repreparing() {
+        let db = memory_db();
+        set_connection_pragmas(&db).unwrap();
+        for _ in 0..3 {
+            let mut recent = db
+                .prepare_cached("SELECT doc FROM movie_docs ORDER BY refreshed DESC LIMIT ?")
+                .unwrap();
+            recent.query([8]).unwrap().next().unwrap();
+            // SQLite counts re-prepares over the statement's whole life.
+            assert_eq!(recent.get_status(StatementStatus::RePrepare), 0);
+        }
     }
 }
