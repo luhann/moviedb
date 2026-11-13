@@ -68,6 +68,12 @@ fn parse_seconds(s: &str) -> Result<Duration, String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    // reqwest's default provider is aws-lc, whose C won't link against musl
+    // when built with glibc headers (__isoc23_* symbols). ring builds cleanly.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("failed to install the ring crypto provider");
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_io()
         .enable_time()
