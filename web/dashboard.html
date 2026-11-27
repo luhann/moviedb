@@ -769,7 +769,7 @@
       </div>
       <div class="field">
         <label for="addYear">Year</label>
-        <input type="text" id="addYear" name="year" placeholder="2008" required autocomplete="off" inputmode="numeric">
+        <input type="text" id="addYear" name="year" required autocomplete="off" inputmode="numeric">
       </div>
       <div class="field">
         <label for="addRating">Personal /100</label>
@@ -1075,6 +1075,9 @@
     localStorage.removeItem(KEY_STORAGE);
     showKeyPrompt("");
   });
+
+  const addYear = document.getElementById("addYear");
+  addYear.defaultValue = addYear.placeholder = String(new Date().getFullYear());
 
   document.getElementById("addForm").addEventListener("submit", async (e) => {
     e.preventDefault();
