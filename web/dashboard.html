@@ -432,6 +432,12 @@
   }
   .chip.stale { color: var(--ink-2); border-color: var(--warning); }
   .chip.stale::before { content: "●"; font-size: 8px; color: var(--warning); }
+  .chip.provisional { color: var(--ink-2); border-style: dashed; border-color: var(--ink-muted); }
+  .title-cell .chip.provisional { margin-left: 6px; }
+  .legend-swatch.provisional {
+    background: color-mix(in oklab, var(--ink-2) 30%, transparent);
+    border: 1px dashed var(--ink-2);
+  }
 
   footer.foot {
     font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted);
@@ -649,6 +655,7 @@
       <div class="legend">
         <span class="legend-item"><span class="legend-swatch" style="background:var(--accent)"></span>you rated higher</span>
         <span class="legend-item"><span class="legend-swatch" style="background:var(--diverge-neg)"></span>IMDb rated higher</span>
+        <span class="legend-item"><span class="legend-swatch provisional"></span>provisional</span>
       </div>
       <div id="divergeWrap"></div>
     </div>
@@ -804,6 +811,10 @@
   const NS = "http://www.w3.org/2000/svg";
   const KEY_STORAGE = "moviedb_api_key";
   const STALE_DAYS = 45; // 1.5x the monthly refresh cadence
+  // OMDB keeps a new release's first snapshot, often taken before release,
+  // and IMDb scores on few votes are still moving.
+  const PROVISIONAL_DAYS = 120;
+  const PROVISIONAL_VOTES = 1000;
 
   const SOURCE = {
     PERSONAL: "Personal",
@@ -1004,6 +1015,41 @@
     return (Date.now() - d.getTime()) / 86400000 > STALE_DAYS;
   }
 
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  // OMDb's "released" is "06 Nov 2026".
+  function releasedTime(movie) {
+    const m = /^(\d{1,2}) ([A-Z][a-z]{2}) (\d{4})$/.exec(movie.released || "");
+    const month = m ? MONTHS.indexOf(m[2]) : -1;
+    return month < 0 ? null : Date.UTC(+m[3], month, +m[1]);
+  }
+  function imdbVotes(movie) {
+    const n = parseInt(String(movie.imdb_votes || "").replace(/,/g, ""), 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  function provisionalReasons(movie) {
+    const reasons = [];
+    const released = releasedTime(movie);
+    if (released === null) {
+      const year = releaseYear(movie);
+      if (year !== null && year >= new Date().getUTCFullYear()) reasons.push("release date unknown");
+    } else {
+      const days = Math.floor((Date.now() - released) / 86400000);
+      if (days < 0) reasons.push("not released yet");
+      else if (days < PROVISIONAL_DAYS) reasons.push(`released ${days} day${days === 1 ? "" : "s"} ago`);
+    }
+    const votes = imdbVotes(movie);
+    if (normalizedRating(movie, SOURCE.IMDB) === null) reasons.push("no IMDb score");
+    else if (votes !== null && votes < PROVISIONAL_VOTES) reasons.push(`${votes.toLocaleString("en-US")} IMDb votes`);
+    return reasons;
+  }
+  const isProvisional = (movie) => provisionalReasons(movie).length > 0;
+  function provisionalChip(movie) {
+    const reasons = provisionalReasons(movie);
+    return reasons.length
+      ? `<span class="chip provisional" title="${escapeHtml(reasons.join(" · "))}">provisional</span>`
+      : "";
+  }
+
   /* ---------------- auth + fetch ---------------- */
   const overlay = document.getElementById("keyOverlay");
   const keyInput = document.getElementById("keyInput");
@@ -1099,9 +1145,13 @@
       if (ok) {
         const docTitle = body?.title || title;
         const docYear = body?.year || year;
-        status.textContent = httpStatus === 201
+        const provisional = body ? provisionalReasons(body) : [];
+        status.textContent = (httpStatus === 201
           ? `Added "${docTitle}" (${docYear}) to the ledger.`
-          : `"${docTitle}" (${docYear}) was already catalogued — rating updated.`;
+          : `"${docTitle}" (${docYear}) was already catalogued — rating updated.`)
+          + (provisional.length
+            ? ` Provisional (${provisional.join(", ")}): OMDB's data for new releases is often a pre-release snapshot, so check it against IMDb.`
+            : "");
         status.className = "add-form-status ok";
         document.getElementById("addForm").reset();
         boot(); // re-fetch + re-render everything so the new/updated title shows up immediately
@@ -1150,17 +1200,22 @@
       ? mean(personalVals).toFixed(0) + "<small>/100</small>"
       : "—";
 
-    const deltas = movies.map((m) => versusImdb(m).delta).filter((v) => v !== null);
+    const provisionalCount = movies.filter(isProvisional).length;
+    const excluded = provisionalCount ? ` (excludes ${provisionalCount} provisional)` : "";
+    const deltas = movies
+      .filter((m) => !isProvisional(m))
+      .map((m) => versusImdb(m).delta)
+      .filter((v) => v !== null);
     const avgDeltaEl = document.getElementById("statAvgDelta");
     if (deltas.length) {
       const avg = mean(deltas);
       avgDeltaEl.textContent = fmtDelta(avg);
       avgDeltaEl.style.color = avg >= 0 ? "var(--good)" : "var(--critical)";
       document.getElementById("statAvgDeltaSub").textContent =
-        avg >= 0 ? "you run warmer than IMDb, on average" : "IMDb runs warmer than you, on average";
+        (avg >= 0 ? "you run warmer than IMDb, on average" : "IMDb runs warmer than you, on average") + excluded;
     } else {
       avgDeltaEl.textContent = "—";
-      document.getElementById("statAvgDeltaSub").textContent = "no comparable titles yet";
+      document.getElementById("statAvgDeltaSub").textContent = "no comparable titles yet" + excluded;
     }
 
     const decades = countBy(years, decadeOf);
@@ -1174,7 +1229,7 @@
   function renderDivergence(movies) {
     const wrap = document.getElementById("divergeWrap");
     const data = movies
-      .map((m) => ({ title: m.title, year: releaseYear(m), ...versusImdb(m) }))
+      .map((m) => ({ title: m.title, year: releaseYear(m), provisional: provisionalReasons(m), ...versusImdb(m) }))
       .filter((d) => d.delta !== null)
       .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
       .slice(0, 8);
@@ -1215,7 +1270,11 @@
       const w = Math.abs(d.delta) * pxPerUnit;
       const barX = d.delta >= 0 ? x0 : x0 - w;
       const color = d.delta >= 0 ? "var(--accent)" : "var(--diverge-neg)";
-      const bar = el("rect", { x: barX, y: cy - 7, width: Math.max(w, 2), height: 14, rx: 4, fill: color, class: "hit" });
+      const barAttrs = { x: barX, y: cy - 7, width: Math.max(w, 2), height: 14, rx: 4, fill: color, class: "hit" };
+      if (d.provisional.length) {
+        Object.assign(barAttrs, { "fill-opacity": 0.3, stroke: color, "stroke-width": 1, "stroke-dasharray": "3 2" });
+      }
+      const bar = el("rect", barAttrs);
       svg.appendChild(bar);
 
       const valX = d.delta >= 0 ? barX + w + 8 : barX - 8;
@@ -1223,7 +1282,8 @@
       val.textContent = fmtDelta(d.delta);
       svg.appendChild(val);
 
-      wire(bar, `<b>${escapeHtml(d.title)}</b>${d.year ? " (" + d.year + ")" : ""}<br>personal ${d.personal.toFixed(0)} · imdb ${d.imdb.toFixed(0)}<br>Δ ${fmtDelta(d.delta)}`);
+      const provisionalTip = d.provisional.length ? `<br>provisional: ${escapeHtml(d.provisional.join(" · "))}` : "";
+      wire(bar, `<b>${escapeHtml(d.title)}</b>${d.year ? " (" + d.year + ")" : ""}<br>personal ${d.personal.toFixed(0)} · imdb ${d.imdb.toFixed(0)}<br>Δ ${fmtDelta(d.delta)}${provisionalTip}`);
     });
   }
 
@@ -1498,7 +1558,7 @@
       const g = firstListed(m.genre) || "—";
       const y = releaseYear(m) || "—";
       tr.innerHTML = `
-        <td class="title-cell"><span class="t">${escapeHtml(m.title)}</span><span class="g">${escapeHtml(g)} · ${y}</span></td>
+        <td class="title-cell"><span class="t">${escapeHtml(m.title)}</span><span class="g">${escapeHtml(g)} · ${y}</span>${provisionalChip(m)}</td>
         <td class="num">${p !== null ? p.toFixed(0) : "—"}</td>
         <td class="num">${i !== null ? i.toFixed(0) : "—"}</td>
         <td class="num ${delta === null ? "" : delta >= 0 ? "delta-up" : "delta-down"}">${delta === null ? "—" : (delta >= 0 ? "▲ " : "▼ ") + Math.abs(delta).toFixed(0)}</td>
@@ -1562,6 +1622,10 @@
     const { delta } = versusImdb(movie);
     if (delta !== null) {
       facts.push(["Δ vs IMDb", `<span class="${delta >= 0 ? "delta-up" : "delta-down"}">${fmtDelta(delta)}</span>`]);
+    }
+    const provisional = provisionalReasons(movie);
+    if (provisional.length) {
+      facts.push(["Provisional", `${provisionalChip(movie)} ${escapeHtml(provisional.join(" · "))}`]);
     }
 
     const refreshed = movie.refreshed;
