@@ -22,10 +22,13 @@ use clap::{Parser, Subcommand};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// One blocking thread runs database work at a time; the rest are for DNS
-// lookups when calling OMDB. tokio's default is 512, and the unit's
-// TasksMax=32 has to cover these plus the worker threads.
-const MAX_BLOCKING_THREADS: usize = 4;
+// Pin thread counts rather than letting tokio default to the host's logical
+// CPU count, so neither unit can blow its systemd TasksMax (32 for serve,
+// 16 for refresh) on a many-core node. One DB connection serializes database
+// work anyway; extra blocking threads cover getaddrinfo calls to OMDB.
+const SERVE_WORKER_THREADS: usize = 2;
+const SERVE_BLOCKING_THREADS: usize = 4;
+const REFRESH_BLOCKING_THREADS: usize = 2;
 
 #[derive(Parser)]
 #[command(name = "moviedb", version)]
@@ -74,27 +77,32 @@ fn main() -> ExitCode {
         .install_default()
         .expect("failed to install the graviola crypto provider");
 
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_io()
-        .enable_time()
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
-        .build()
-        .expect("failed to build tokio runtime")
-        .block_on(async {
-            match cli.command {
-                Command::Serve { host, port } => {
-                    http::serve(host, port).await;
-                    ExitCode::SUCCESS
-                }
-                Command::Refresh {
-                    db_path,
-                    limit,
-                    sleep,
-                    dry_run,
-                } => {
-                    let db_path = db_path.unwrap_or_else(util::db_path);
-                    refresh::refresh(db_path, limit, sleep, dry_run).await
-                }
-            }
-        })
+    match cli.command {
+        Command::Serve { host, port } => {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(SERVE_WORKER_THREADS)
+                .max_blocking_threads(SERVE_BLOCKING_THREADS)
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("failed to build tokio runtime")
+                .block_on(http::serve(host, port));
+            ExitCode::SUCCESS
+        }
+        Command::Refresh {
+            db_path,
+            limit,
+            sleep,
+            dry_run,
+        } => {
+            let db_path = db_path.unwrap_or_else(util::db_path);
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(REFRESH_BLOCKING_THREADS)
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("failed to build tokio runtime")
+                .block_on(refresh::refresh(db_path, limit, sleep, dry_run))
+        }
+    }
 }
