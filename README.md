@@ -1,7 +1,7 @@
 # moviedb
 
 moviedb is my personal movie database. It keeps track of every movie I have watched, my own rating for each one, and
-the ratings from IMDb, Rotten Tomatoes and Metacritic — including how those ratings change over time.
+the ratings from IMDb, Rotten Tomatoes and Metacritic.
 
 The original version was three AWS Lambda functions behind API Gateway, storing movies in DynamoDB. This version is a
 single static Rust binary backed by SQLite, and it runs in an LXC on my Proxmox cluster. The binary has two subcommands:
@@ -116,32 +116,14 @@ rejected API key or an OMDB error it doesn't recognise all stop the run immediat
 `moviedb-refresh.timer` runs the refresh monthly in the same sandbox as the API, and the logs go to
 `journalctl -u moviedb-refresh`. To run it now, use `systemctl start moviedb-refresh`.
 
-**Don't run a real refresh directly as root.** SQLite would create the WAL and SHM files owned by root, and the
-service's dynamic user can't replace them. If you need extra flags, run it inside the unit's sandbox instead:
-
 ```bash
 systemd-run --wait --pty -p DynamicUser=yes -p User=moviedb -p StateDirectory=moviedb \
   -p EnvironmentFile=/etc/moviedb.env /opt/moviedb/moviedb refresh --dry-run
 ```
 
-## Backups
-
-`/var/lib/moviedb/movies.db` is the whole dataset, so back up either the container or just that file. The database is
-in WAL mode, which means copying the file while the service is running might not give you a consistent copy. Use
-`sqlite3 movies.db ".backup backup.db"` instead.
-
 ## Dashboard
 
 `web/dashboard.html` is a single-file dashboard for the API. It's just a static file, with no build step.
-
-It uses my [patroclus](https://github.com/luhann/patroclus) theme. The token block at the top of the file is the same
-one my other sites use, plus two values they don't need (the meta accent and the shadow), so you can diff it against
-patroclus's `design.yaml`. Dark mode is the default. The toggle in the header switches to light mode, and the choice is
-remembered in `localStorage` under `theme_pref_v2`.
-
-I serve it with Caddy's `file_server`, and the page is installed as `index.html`. The fonts are self-hosted rather
-than loaded from a CDN, so **`fonts/` has to be deployed alongside the page**. Without it the page still loads, but
-falls back to system fonts.
 
 `scripts/deploy.sh` ships the page and `web/fonts/` once the API has restarted, so if the binary deploy fails the old
 page stays up. `scripts/deploy.sh --web-only` ships just the page and fonts, without touching the API. Unlike the
@@ -151,29 +133,6 @@ through the Proxmox host. If your Caddy root and port differ from mine, set `WEB
 After copying, the script checks the page's checksum on the container. It then requests the page and every font from
 Caddy directly, and again through `PUBLIC_URL=` (`https://omdb.luhann.com` by default, or set it empty to skip). If a
 font didn't make it, the deploy fails.
-
-## Routing
-
-This is up to you. I use [Traefik](https://github.com/traefik/traefik) as a reverse proxy, but anything that can reach
-the API will work.
-
-## Upgrading to 3.0
-
-3.0 changed the database schema, and only the `v3.0.0` tag can migrate a 2.x database. To upgrade, run that tag's
-`moviedb serve` against the database once, then move to the latest version. Later versions don't include the
-migration. Once migrated, a 2.x binary can no longer use the database, so take a backup first (see
-[Backups](#backups)).
-
-The API changes in 3.0 were:
-
-- My rating is now a top-level `personal` number, rather than a `Personal` entry in `ratings`. `ratings` now only
-  holds OMDB's ratings, and `rating=` on POST must be a whole number from 0 to 100.
-- `_refreshed` is now `refreshed`. `/movies/recent` sorts by it, and no longer adds a `last_refreshed` field (it always
-  had the same value anyway).
-- A refresh no longer repeats my rating in the history, so `Personal` snapshots now record when I actually rated a
-  movie.
-- The 503 for running out of database capacity is gone. A request now waits for the database instead.
-- Every error's `type` is `about:blank`. The quota 503 used to have its own URN.
 
 ## Changes From the Lambda Version
 
