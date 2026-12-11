@@ -93,6 +93,10 @@ class Stub(BaseHTTPRequestHandler):
                 del doc["Title"]
             if imdb_id == "tt0000003":
                 rerate_mid_run(imdb_id, 42)
+            if imdb_id == "tt0000006":
+                del doc["imdbID"]
+            if imdb_id == "tt0000007":
+                doc["imdbID"] = "tt9999999"
         body = json.dumps(doc).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -465,9 +469,13 @@ def main():
         # saving, and a re-rate made during the run is kept.
         db = sqlite3.connect(db_path)
         b_doc = {"title": "TitleGone", "year": "2003", "ratings": []}
+        no_id_doc = {"title": "IdGone", "year": "2004", "ratings": []}
+        redirect_doc = {"title": "Redirected", "year": "2005", "ratings": []}
         insert_movie(db, "tt0000002", b_doc)
         insert_movie(db, "tt0000003", titled("Rerated"), personal=50)
         insert_movie(db, "tt0000005", titled("GoneFromOmdb"))
+        insert_movie(db, "tt0000006", no_id_doc)
+        insert_movie(db, "tt0000007", redirect_doc)
         db.commit()
         db.close()
 
@@ -506,6 +514,25 @@ def main():
             (
                 "refresh: unknown id skipped, run still succeeds",
                 "SKIP GoneFromOmdb [tt0000005]" in out.stdout,
+            )
+        )
+        no_id_after = db.execute(
+            "SELECT data FROM movies WHERE imdb_id='tt0000006'"
+        ).fetchone()[0]
+        results.append(
+            (
+                "refresh: missing imdbID not persisted",
+                "missing imdbID" in out.stdout and no_id_after == json.dumps(no_id_doc),
+            )
+        )
+        redirect_after = db.execute(
+            "SELECT data FROM movies WHERE imdb_id='tt0000007'"
+        ).fetchone()[0]
+        results.append(
+            (
+                "refresh: mismatched imdbID not persisted",
+                'returned imdbID "tt9999999"' in out.stdout
+                and redirect_after == json.dumps(redirect_doc),
             )
         )
         db.close()

@@ -8,9 +8,9 @@ use serde_json::{Map, Value, json};
 const DEFAULT_OMDB_URL: &str = "https://www.omdbapi.com/";
 const DEFAULT_DB_PATH: &str = "/var/lib/moviedb/movies.db";
 
-/// Converts an OMDB field name to snake_case. Acronyms stay one word:
-/// "totalSeasons" -> "total_seasons", "BoxOffice" -> "box_office",
-/// "imdbID" -> "imdb_id", "DVD" -> "dvd". Every stored and served key is
+/// Converts an OMDB field name to `snake_case`. Acronyms stay one word:
+/// "totalSeasons" -> "`total_seasons`", "`BoxOffice`" -> "`box_office`",
+/// "imdbID" -> "`imdb_id`", "DVD" -> "dvd". Every stored and served key is
 /// spelled by this function.
 pub(crate) fn snake_case(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
@@ -48,7 +48,7 @@ pub(crate) fn snake_case_entry_keys(entries: Vec<Value>) -> Vec<Value> {
 }
 
 /// Turns a successful OMDB response into the doc we store. Keys are
-/// snake_cased and keep OMDB's order, `Response` is dropped, and `ratings`
+/// `snake_cased` and keep OMDB's order, `Response` is dropped, and `ratings`
 /// is always there, even if OMDB left it out. Both POST and the refresh job
 /// build their docs here.
 pub(crate) fn normalize_omdb(omdb: Map<String, Value>) -> Map<String, Value> {
@@ -67,22 +67,106 @@ pub(crate) fn normalize_omdb(omdb: Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-/// What an OMDB error response (Response=False) means for us.
-pub(crate) enum OmdbError {
+/// A validated, normalized OMDB movie document.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OmdbMovie {
+    pub(crate) imdb_id: String,
+    pub(crate) title: String,
+    pub(crate) doc: Map<String, Value>,
+}
+
+/// Why an OMDB lookup didn't yield a usable movie.
+#[derive(Debug)]
+pub(crate) enum OmdbFetchError {
+    /// Transport failure, timeout, or a body that wasn't JSON. Any request
+    /// URL (which carries `apikey=`) has already been stripped.
+    Request(reqwest::Error),
     /// The API key's daily quota is used up. OMDB words this two ways.
     DailyLimit,
-    /// OMDB has no movie with that title (`t=`) or ID (`i=`).
+    /// OMDB has no movie for that title (`t=`) or ID (`i=`). Carries OMDB's
+    /// own `Error` string for `refresh`'s log output.
+    NotFound(String),
+    /// OMDB returned `Response=True` without a non-empty `imdbID` or `Title`.
+    MissingField(&'static str),
+    /// Any other `Response=False` error (including `Invalid API key!`), or a
+    /// JSON reply that wasn't an object. Retrying won't help.
+    Unrecognized(String),
+}
+
+/// What an OMDB error response (`Response=False`) means for us.
+enum OmdbError {
+    DailyLimit,
     NotFound,
-    /// Anything else, including `Invalid API key!`. Retrying won't help.
     Other,
 }
 
-pub(crate) fn classify_omdb_error(error: &str) -> OmdbError {
+fn classify_omdb_error(error: &str) -> OmdbError {
     match error {
         "Daily request limit reached!" | "Request limit reached!" => OmdbError::DailyLimit,
         "Movie not found!" | "Incorrect IMDb ID." | "Error getting data." => OmdbError::NotFound,
         _ => OmdbError::Other,
     }
+}
+
+/// Interprets a decoded OMDB JSON body, normalizes its keys, and checks that
+/// `imdb_id` and `title` are present and non-empty.
+pub(crate) fn parse_omdb(body: Value) -> Result<OmdbMovie, OmdbFetchError> {
+    let omdb = match body {
+        Value::Object(obj) if obj.get("Response").and_then(Value::as_str) == Some("True") => obj,
+        other => {
+            let error = other.get("Error").and_then(Value::as_str).unwrap_or("");
+            return Err(match classify_omdb_error(error) {
+                OmdbError::DailyLimit => OmdbFetchError::DailyLimit,
+                OmdbError::NotFound => OmdbFetchError::NotFound(error.to_string()),
+                OmdbError::Other => OmdbFetchError::Unrecognized(error.to_string()),
+            });
+        }
+    };
+
+    let doc = normalize_omdb(omdb);
+    let Some(imdb_id) = doc
+        .get("imdb_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return Err(OmdbFetchError::MissingField("imdbID"));
+    };
+    // Without a title the movie could never be found by a ?title= filter.
+    let Some(title) = doc
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return Err(OmdbFetchError::MissingField("Title"));
+    };
+    Ok(OmdbMovie {
+        imdb_id,
+        title,
+        doc,
+    })
+}
+
+/// Queries OMDB, decodes the JSON body before checking HTTP status (OMDB
+/// sends JSON errors such as `Invalid API key!` with status 401), and
+/// normalizes and validates the movie document.
+pub(crate) async fn fetch_omdb(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<OmdbMovie, OmdbFetchError> {
+    let resp = client
+        .get(url)
+        .query(query)
+        .send()
+        .await
+        .map_err(|e| OmdbFetchError::Request(e.without_url()))?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| OmdbFetchError::Request(e.without_url()))?;
+    parse_omdb(body)
 }
 
 /// Reads an environment variable, treating an empty value as unset. An empty
@@ -121,18 +205,17 @@ pub(crate) fn utcnow() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, false)
 }
 
-/// Compares two byte strings in constant time, so the time taken doesn't
-/// reveal how much of the API key was right. A length mismatch is folded
-/// into the result instead of returning early.
-pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+/// Compares `given` against `expected` in time proportional only to
+/// `expected.len()`, without short-circuiting on the first mismatched byte or
+/// length. `black_box` keeps the optimizer from turning the accumulator into
+/// an early-exit comparison.
+pub(crate) fn ct_eq(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = given.len() ^ expected.len();
+    for (i, &b) in expected.iter().enumerate() {
+        let a = given.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(a ^ b));
     }
-    if a.len() != b.len() {
-        diff |= 0xff;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -245,6 +328,57 @@ mod tests {
         for e in ["Invalid API key!", "", "Something new"] {
             assert!(matches!(classify_omdb_error(e), OmdbError::Other), "{e}");
         }
+    }
+
+    #[test]
+    fn parse_omdb_validates_required_fields_and_classifies_errors() {
+        let ok = parse_omdb(json!({
+            "Title": "The Matrix",
+            "imdbID": "tt0133093",
+            "Response": "True",
+        }))
+        .unwrap();
+        assert_eq!(ok.imdb_id, "tt0133093");
+        assert_eq!(ok.title, "The Matrix");
+        assert_eq!(ok.doc["ratings"], json!([]));
+
+        for bad in [
+            json!({"Title": "No ID", "Response": "True"}),
+            json!({"Title": "Empty ID", "imdbID": "", "Response": "True"}),
+        ] {
+            assert!(matches!(
+                parse_omdb(bad),
+                Err(OmdbFetchError::MissingField("imdbID"))
+            ));
+        }
+
+        for bad in [
+            json!({"imdbID": "tt0133093", "Response": "True"}),
+            json!({"Title": "", "imdbID": "tt0133093", "Response": "True"}),
+        ] {
+            assert!(matches!(
+                parse_omdb(bad),
+                Err(OmdbFetchError::MissingField("Title"))
+            ));
+        }
+
+        assert!(matches!(
+            parse_omdb(json!({"Response": "False", "Error": "Request limit reached!"})),
+            Err(OmdbFetchError::DailyLimit)
+        ));
+        assert!(matches!(
+            parse_omdb(json!({"Response": "False", "Error": "Movie not found!"})),
+            Err(OmdbFetchError::NotFound(e)) if e == "Movie not found!"
+        ));
+        assert!(matches!(
+            parse_omdb(json!({"Response": "False", "Error": "Invalid API key!"})),
+            Err(OmdbFetchError::Unrecognized(e)) if e == "Invalid API key!"
+        ));
+        // Non-object JSON still maps cleanly instead of panicking.
+        assert!(matches!(
+            parse_omdb(json!(["unexpected"])),
+            Err(OmdbFetchError::Unrecognized(e)) if e.is_empty()
+        ));
     }
 
     #[test]

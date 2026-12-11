@@ -3,9 +3,9 @@
 //!
 //!   POST /movies  ?title=&rating=&year=     fetch from OMDB, store, snapshot ratings
 //!   GET  /movies  [?title=] [?year=]        all movies, optionally filtered
-//!   GET  /movies/recent  [?limit=]          most recently refreshed (default 10, max 50)
-//!   GET  /movies/{imdb_id}                  one movie
-//!   GET  /movies/{imdb_id}/history          ratings snapshots, oldest first
+//!   GET  `/movies/recent`  [?limit=]        most recently refreshed (default 10, max 50)
+//!   GET  `/movies/{imdb_id}`                one movie
+//!   GET  `/movies/{imdb_id}/history`        ratings snapshots, oldest first
 //!
 //! A movie lives at `/movies/{imdb_id}`. Title and year are filters on the
 //! collection, not an address: they aren't unique, so a filter can match
@@ -20,7 +20,7 @@
 //!
 //!   400 malformed path parameter (bad percent-escapes)
 //!   401 missing or wrong x-api-key
-//!   404 unknown imdb_id, or a path the API doesn't serve
+//!   404 unknown `imdb_id`, or a path the API doesn't serve
 //!   405 wrong method (with `Allow`)
 //!   422 query parameter missing, empty or unparseable
 //!   502 OMDB couldn't be reached, sent something that isn't JSON, returned
@@ -40,17 +40,15 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
-use serde::Deserialize;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 
 use crate::db::{self, snapshot_ratings};
-use crate::util::{
-    OmdbError, classify_omdb_error, ct_eq, db_path, normalize_omdb, omdb_url, require_env, utcnow,
-};
+use crate::util::{OmdbFetchError, ct_eq, db_path, fetch_omdb, omdb_url, require_env, utcnow};
 
 struct AppState {
     /// One connection is plenty for a single user. It's behind an async
@@ -227,7 +225,11 @@ async fn upsert_movie(
             .optional()?
             .is_some();
         tx.execute(
-            "INSERT OR REPLACE INTO movies (imdb_id, data, personal, refreshed) VALUES (?, ?, ?, ?)",
+            "INSERT INTO movies (imdb_id, data, personal, refreshed) VALUES (?, ?, ?, ?)
+             ON CONFLICT(imdb_id) DO UPDATE SET
+                 data = excluded.data,
+                 personal = excluded.personal,
+                 refreshed = excluded.refreshed",
             params![imdb_id, data, personal, now],
         )?;
         snapshot_ratings(&tx, &imdb_id, &snapshot, &now)?;
@@ -268,71 +270,46 @@ async fn add_movie(State(state): State<Arc<AppState>>, Params(p): Params<AddPara
             "rating must be a whole number from 0 to 100",
         );
     }
-    let resp = match state
-        .client
-        .get(&state.omdb_url)
-        .query(&[
+    let movie = match fetch_omdb(
+        &state.client,
+        &state.omdb_url,
+        &[
             ("apikey", state.omdb_key.as_str()),
             ("t", p.title.as_str()),
             ("y", p.year.as_str()),
-        ])
-        .send()
-        .await
+        ],
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return omdb_unreachable(e),
-    };
-    let omdb = match resp.json::<Value>().await {
-        Ok(Value::Object(obj)) if obj.get("Response").and_then(Value::as_str) == Some("True") => {
-            obj
-        }
-        Ok(other) => {
-            return omdb_failure(other.get("Error").and_then(Value::as_str).unwrap_or(""), &p);
-        }
-        Err(e) => return omdb_unreachable(e),
+        Ok(m) => m,
+        Err(e) => return omdb_error_response(e, &p),
     };
 
-    let doc = normalize_omdb(omdb);
-    let Some(imdb_id) = doc.get("imdb_id").and_then(Value::as_str).map(String::from) else {
-        eprintln!("OMDB response missing imdbID");
-        return detail(StatusCode::BAD_GATEWAY, "OMDB response missing imdbID");
-    };
-    // Without a title the movie could never be found by a ?title= filter.
-    if doc.get("title").and_then(Value::as_str).is_none() {
-        eprintln!("OMDB response missing Title");
-        return detail(StatusCode::BAD_GATEWAY, "OMDB response missing Title");
-    }
     // History records your rating alongside OMDB's.
-    let mut snapshot = doc["ratings"].as_array().cloned().unwrap_or_default();
+    let mut snapshot = movie.doc["ratings"].as_array().cloned().unwrap_or_default();
     snapshot.push(json!({ "source": "Personal", "value": p.rating.to_string() }));
-    let data = match serde_json::to_string(&doc) {
+    let data = match serde_json::to_string(&movie.doc) {
         Ok(s) => s,
         Err(e) => return internal_error(format!("failed to serialize movie doc: {e}")),
     };
-    upsert_movie(&state, imdb_id, data, p.rating, snapshot).await
+    upsert_movie(&state, movie.imdb_id, data, p.rating, snapshot).await
 }
 
-/// OMDB didn't give us a JSON answer: it timed out, couldn't be reached, or
-/// sent something else.
-fn omdb_unreachable(e: reqwest::Error) -> Response {
-    // without_url() keeps the OMDB API key, which is in the query string,
-    // out of the log.
-    let e = e.without_url();
-    eprintln!("OMDB request failed: {e}");
-    let (status, msg) = if e.is_timeout() {
-        (StatusCode::GATEWAY_TIMEOUT, "OMDB did not respond in time")
-    } else if e.is_connect() {
-        (StatusCode::BAD_GATEWAY, "Could not connect to OMDB")
-    } else {
-        (StatusCode::BAD_GATEWAY, "Bad response from OMDB")
-    };
-    detail(status, msg)
-}
-
-/// Turns an OMDB error response into ours.
-fn omdb_failure(error: &str, p: &AddParams) -> Response {
-    match classify_omdb_error(error) {
-        OmdbError::DailyLimit => {
+/// Turns a failed OMDB lookup into the corresponding HTTP error response.
+fn omdb_error_response(err: OmdbFetchError, p: &AddParams) -> Response {
+    match err {
+        OmdbFetchError::Request(e) => {
+            eprintln!("OMDB request failed: {e}");
+            let (status, msg) = if e.is_timeout() {
+                (StatusCode::GATEWAY_TIMEOUT, "OMDB did not respond in time")
+            } else if e.is_connect() {
+                (StatusCode::BAD_GATEWAY, "Could not connect to OMDB")
+            } else {
+                (StatusCode::BAD_GATEWAY, "Bad response from OMDB")
+            };
+            detail(status, msg)
+        }
+        OmdbFetchError::DailyLimit => {
             // 503 rather than 429, because it's OMDB's quota that ran out,
             // not the caller who's being limited. OMDB doesn't say when the
             // quota resets, so ask for a retry in 24h to be safe.
@@ -344,8 +321,13 @@ fn omdb_failure(error: &str, p: &AddParams) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("86400"));
             resp
         }
-        OmdbError::NotFound => detail(StatusCode::NOT_FOUND, "Movie not found"),
-        OmdbError::Other => {
+        OmdbFetchError::NotFound(_) => detail(StatusCode::NOT_FOUND, "Movie not found"),
+        OmdbFetchError::MissingField(field) => {
+            let msg = format!("OMDB response missing {field}");
+            eprintln!("{msg}");
+            detail(StatusCode::BAD_GATEWAY, &msg)
+        }
+        OmdbFetchError::Unrecognized(error) => {
             eprintln!(
                 "OMDB returned an unrecognized error for {} ({}): {error:?}",
                 p.title, p.year
@@ -362,22 +344,21 @@ async fn list_movies(
     with_conn(&state, "list movies", move |conn| {
         let title = p.title.as_deref().filter(|s| !s.is_empty());
         let year = p.year.as_deref().filter(|s| !s.is_empty());
-        let (sql, filters) = match (title, year) {
-            (None, None) => ("SELECT doc FROM movie_docs", vec![]),
-            (Some(t), None) => ("SELECT doc FROM movie_docs WHERE title = ?", vec![t]),
-            (None, Some(y)) => ("SELECT doc FROM movie_docs WHERE year = ?", vec![y]),
-            (Some(t), Some(y)) => (
+        match (title, year) {
+            (None, None) => json_array(conn, "SELECT doc FROM movie_docs", []),
+            (Some(t), None) => json_array(conn, "SELECT doc FROM movie_docs WHERE title = ?", [t]),
+            (None, Some(y)) => json_array(conn, "SELECT doc FROM movie_docs WHERE year = ?", [y]),
+            (Some(t), Some(y)) => json_array(
+                conn,
                 "SELECT doc FROM movie_docs WHERE title = ? AND year = ?",
-                vec![t, y],
+                [t, y],
             ),
-        };
-        json_array(conn, sql, params_from_iter(filters))
+        }
     })
     .await
 }
 
-/// The dashboard's "recently catalogued" list: the N most recently
-/// refreshed movies, newest first.
+/// The N most recently refreshed movies, newest first.
 async fn get_recent(
     State(state): State<Arc<AppState>>,
     Params(p): Params<RecentParams>,
@@ -385,6 +366,7 @@ async fn get_recent(
     let limit = p
         .limit
         .map_or(DEFAULT_RECENT_LIMIT, |n| n.min(MAX_RECENT_LIMIT));
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     with_conn(&state, "list recent movies", move |conn| {
         json_array(
             conn,
@@ -393,7 +375,7 @@ async fn get_recent(
             ORDER BY refreshed DESC, imdb_id DESC
             LIMIT ?
             ",
-            [limit as i64],
+            [limit],
         )
     })
     .await
@@ -413,6 +395,19 @@ async fn get_movie(State(state): State<Arc<AppState>>, ImdbId(imdb_id): ImdbId) 
     .await
 }
 
+#[derive(Serialize)]
+struct Snapshot {
+    observed: String,
+    source: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct HistoryResponse {
+    imdb_id: String,
+    snapshots: Vec<Snapshot>,
+}
+
 async fn get_history(State(state): State<Arc<AppState>>, ImdbId(imdb_id): ImdbId) -> Response {
     with_conn(&state, "fetch history", move |conn| {
         // One query instead of checking the movie exists first. With the
@@ -428,23 +423,23 @@ async fn get_history(State(state): State<Arc<AppState>>, ImdbId(imdb_id): ImdbId
             WHERE m.imdb_id = ? ORDER BY h.observed ASC, h.source ASC
             ",
         )?;
-        let rows = stmt
-            .query_map(params![imdb_id], |r| {
-                Ok(match r.get::<_, Option<String>>(0)? {
-                    Some(observed) => Some(json!({
-                        "observed": observed,
-                        "source": r.get::<_, String>(1)?,
-                        "value": r.get::<_, String>(2)?,
-                    })),
-                    None => None,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<Option<Value>>>>()?;
-        if rows.is_empty() {
+        let mut rows = stmt.query(params![imdb_id])?;
+        let mut found_movie = false;
+        let mut snapshots = Vec::new();
+        while let Some(row) = rows.next()? {
+            found_movie = true;
+            if let Some(observed) = row.get::<_, Option<String>>(0)? {
+                snapshots.push(Snapshot {
+                    observed,
+                    source: row.get(1)?,
+                    value: row.get(2)?,
+                });
+            }
+        }
+        if !found_movie {
             return Ok(detail(StatusCode::NOT_FOUND, "Movie not found"));
         }
-        let snapshots: Vec<Value> = rows.into_iter().flatten().collect();
-        Ok(Json(json!({ "imdb_id": imdb_id, "snapshots": snapshots })).into_response())
+        Ok(Json(HistoryResponse { imdb_id, snapshots }).into_response())
     })
     .await
 }

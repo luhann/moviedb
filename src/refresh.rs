@@ -10,16 +10,12 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use crate::db::{ratings_entry_field, set_connection_pragmas, snapshot_ratings};
-use crate::util::{OmdbError, classify_omdb_error, normalize_omdb, omdb_url, require_env, utcnow};
+use crate::util::{OmdbFetchError, fetch_omdb, omdb_url, require_env, utcnow};
 
 /// How many failures in a row end the run. One timeout is worth skipping,
 /// but several in a row means OMDB or the network is down, and every
 /// remaining movie would just time out too.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
-
-fn doc_str<'a>(doc: &'a Value, key: &str, default: &'a str) -> &'a str {
-    doc.get(key).and_then(Value::as_str).unwrap_or(default)
-}
 
 fn ratings_of(doc: &Map<String, Value>) -> &[Value] {
     doc.get("ratings")
@@ -139,59 +135,50 @@ async fn refresh_movie(
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or(imdb_id);
-    let response: reqwest::Result<Value> = async {
-        cfg.client
-            .get(cfg.omdb_url)
-            .query(&[("apikey", cfg.api_key), ("i", imdb_id)])
-            .send()
-            .await?
-            .json()
-            .await
-    }
-    .await;
-    let omdb = match response {
-        Ok(Value::Object(obj)) if obj.get("Response").and_then(Value::as_str) == Some("True") => {
-            obj
+    let movie = match fetch_omdb(
+        cfg.client,
+        cfg.omdb_url,
+        &[("apikey", cfg.api_key), ("i", imdb_id)],
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(OmdbFetchError::DailyLimit) => return RefreshOutcome::DailyLimitReached,
+        Err(OmdbFetchError::NotFound(error)) => {
+            println!("SKIP {label} [{imdb_id}]: {error}");
+            return RefreshOutcome::Skipped;
         }
-        Ok(other) => {
-            let error = doc_str(&other, "Error", "");
-            return match classify_omdb_error(error) {
-                OmdbError::DailyLimit => RefreshOutcome::DailyLimitReached,
-                OmdbError::NotFound => {
-                    println!("SKIP {label} [{imdb_id}]: {error}");
-                    RefreshOutcome::Skipped
-                }
-                OmdbError::Other => {
-                    eprintln!("ABORT at {label} [{imdb_id}]: OMDB error {error:?}");
-                    RefreshOutcome::Fatal
-                }
-            };
+        Err(OmdbFetchError::MissingField(field)) => {
+            println!("SKIP {imdb_id}: OMDB response missing {field} — not persisted");
+            return RefreshOutcome::Skipped;
         }
-        // without_url() keeps the API key out of the log.
-        Err(e) => {
-            eprintln!(
-                "FAIL {label} [{imdb_id}]: OMDB request failed: {}",
-                e.without_url()
-            );
+        Err(OmdbFetchError::Unrecognized(error)) => {
+            eprintln!("ABORT at {label} [{imdb_id}]: OMDB error {error:?}");
+            return RefreshOutcome::Fatal;
+        }
+        Err(OmdbFetchError::Request(e)) => {
+            eprintln!("FAIL {label} [{imdb_id}]: OMDB request failed: {e}");
             return RefreshOutcome::Failed;
         }
     };
 
-    let doc = normalize_omdb(omdb);
-    // Without a title the movie could never be found by a ?title= filter,
-    // so don't save it.
-    let Some(title) = doc.get("title").and_then(Value::as_str) else {
-        println!("SKIP {imdb_id}: OMDB response missing Title — not persisted");
+    if movie.imdb_id != imdb_id {
+        println!(
+            "SKIP {label} [{imdb_id}]: OMDB returned imdbID {:?} — not persisted",
+            movie.imdb_id
+        );
         return RefreshOutcome::Skipped;
-    };
-    let year = doc.get("year").and_then(Value::as_str).unwrap_or("?");
+    }
+
+    let title = &movie.title;
+    let year = movie.doc.get("year").and_then(Value::as_str).unwrap_or("?");
 
     if cfg.dry_run {
-        let diff = dry_run_diff(ratings_of(stored), ratings_of(&doc));
+        let diff = dry_run_diff(ratings_of(stored), ratings_of(&movie.doc));
         println!("DRY  {title} ({year}): {diff}");
         return RefreshOutcome::Refreshed;
     }
-    match write_refreshed(db, imdb_id, &doc) {
+    match write_refreshed(db, imdb_id, &movie.doc) {
         Ok(()) => {
             println!("OK   {title} ({year})");
             RefreshOutcome::Refreshed
@@ -307,13 +294,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn doc_str_present_and_default() {
-        let doc = json!({"title": "The Matrix"});
-        assert_eq!(doc_str(&doc, "title", "?"), "The Matrix");
-        assert_eq!(doc_str(&doc, "missing", "?"), "?");
-    }
 
     #[test]
     fn dry_run_diff_reports_no_changes_when_ratings_are_identical() {
