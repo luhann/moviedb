@@ -1200,12 +1200,10 @@
       ? mean(personalVals).toFixed(0) + "<small>/100</small>"
       : "—";
 
-    const provisionalCount = movies.filter(isProvisional).length;
+    const settled = movies.filter((m) => !isProvisional(m));
+    const provisionalCount = movies.length - settled.length;
     const excluded = provisionalCount ? ` (excludes ${provisionalCount} provisional)` : "";
-    const deltas = movies
-      .filter((m) => !isProvisional(m))
-      .map((m) => versusImdb(m).delta)
-      .filter((v) => v !== null);
+    const deltas = settled.map((m) => versusImdb(m).delta).filter((v) => v !== null);
     const avgDeltaEl = document.getElementById("statAvgDelta");
     if (deltas.length) {
       const avg = mean(deltas);
@@ -1962,10 +1960,14 @@
   async function boot() {
     statusLine.textContent = "connecting…";
     try {
-      const [movies, recentMovies] = await Promise.all([
-        apiFetch("/movies"),
-        apiFetch("/movies/recent?limit=8"),
-      ]);
+      const movies = await apiFetch("/movies");
+      // `/movies` already carries every doc with its fixed-width UTC
+      // `refreshed` timestamp, so derive the top 8 here (matching SQLite's
+      // `ORDER BY refreshed DESC, imdb_id DESC`) instead of a second request.
+      const cmpDesc = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
+      const recentMovies = [...movies]
+        .sort((a, b) => cmpDesc(a.refreshed || "", b.refreshed || "") || cmpDesc(a.imdb_id || "", b.imdb_id || ""))
+        .slice(0, 8);
       statusLine.textContent = "live · " + movies.length + " titles";
       renderStats(movies);
       renderDivergence(movies);
